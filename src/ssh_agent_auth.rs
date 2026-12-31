@@ -209,11 +209,11 @@ impl<'a> AgentClient<'a> {
         if self.stream.is_none() {
             self.stream = Some(AgentStream::connect(self.addr, deadline)?);
         }
-        let result = if let Some(stream) = self.stream.as_mut() {
+        let result: Result<Message, ErrType> = if let Some(stream) = self.stream.as_mut() {
             Self::write_message(stream, cmd, deadline)
                 .and_then(|_| Self::read_message(stream, deadline))
         } else {
-            Err(RsshErr::InvalidRspErr.into_ptr())
+            Err(RsshErr::InvalidRspErr.into_ptr() as ErrType)
         };
         // Never retry on a potentially desynchronized stream or replay a
         // signature request after timeout. A later request gets a new connection.

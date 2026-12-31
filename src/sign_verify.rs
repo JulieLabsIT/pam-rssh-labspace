@@ -3,6 +3,7 @@ use openssl::ec::{EcGroup, EcKey, EcPoint};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Public};
+#[cfg(test)]
 use ssh_agent::proto;
 use ssh_agent::proto::public_key::PublicKey;
 use ssh_agent::proto::KeyTypeEnum;
