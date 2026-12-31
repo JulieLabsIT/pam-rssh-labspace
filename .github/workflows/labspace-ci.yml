@@ -1,0 +1,70 @@
+name: LabSpace CI
+
+on:
+  push:
+    branches:
+      - 'feature/**'
+      - 'security/**'
+      - 'ci/**'
+      - 'packaging/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout (including pinned submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpam0g-dev libclang-dev libssl-dev pkg-config build-essential openssh-client
+          rustc --version
+          cargo --version
+          openssl version
+
+      - name: Compile release
+        run: cargo build --locked --release
+
+      - name: Run tests with an isolated SSH agent
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir=$(mktemp -d)
+          trap 'ssh-agent -k >/dev/null 2>&1 || true; rm -rf "$workdir"' EXIT
+          eval "$(ssh-agent -a "$workdir/agent.sock")"
+          for bits in 256 384 521; do
+            ssh-keygen -q -N "" -t ecdsa -b "$bits" -f "$workdir/ecdsa-$bits"
+            ssh-add "$workdir/ecdsa-$bits"
+          done
+          ssh-keygen -q -N "" -t ed25519 -f "$workdir/ed25519"
+          ssh-keygen -q -N "" -t rsa -b 3072 -f "$workdir/rsa"
+          ssh-add "$workdir/ed25519" "$workdir/rsa"
+          cargo test --locked --release
+
+      - name: Inspect compiled module
+        run: |
+          file target/release/libpam_rssh.so
+          ldd target/release/libpam_rssh.so
+          sha256sum target/release/libpam_rssh.so > target/release/libpam_rssh.so.sha256
+
+      - name: Upload compiled module
+        uses: actions/upload-artifact@v4
+        with:
+          name: pam-rssh-labspace-linux-x86_64
+          path: |
+            target/release/libpam_rssh.so
+            target/release/libpam_rssh.so.sha256
+          if-no-files-found: error
+          retention-days: 7

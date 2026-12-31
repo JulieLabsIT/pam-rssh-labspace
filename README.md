@@ -155,7 +155,7 @@ auth sufficient libpam_rssh.so debug authorized_keys_command=/usr/bin/sss_ssh_au
 
 The key file (`auth_key_file` or the output of `authorized_keys_command`) uses
 the OpenSSH `authorized_keys` format, so options may precede the key on the
-same line. Unknown options are ignored as before; the following one changes
+same line. Unknown options are ignored as before; the following options change
 how a signature is verified:
 
 - `no-touch-required` Accept a security-key signature whose FIDO user-presence
@@ -171,7 +171,19 @@ how a signature is verified:
 no-touch-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBRogHNAvK4P9f8EKulnxrF8SfKIdqNrIleHdj0wvAU5AAAADXNzaDpUb3VjaE9ubHk= user@host
 ```
 
-Only use this for keys that were intentionally created without touch
+- `verify-required` Require the signed FIDO user-verification flag (UV, e.g.
+  PIN or biometrics), independently of the presence flag (UP). A signature
+  without UV is rejected even when it is cryptographically valid. This option
+  is supported for both ED25519-SK and ECDSA-SK; non-FIDO keys carrying it are
+  rejected rather than silently ignoring the policy. Without the option, the
+  previous verification behavior is unchanged.
+
+For example, prefix an existing FIDO public key line with `verify-required`.
+Touch remains required unless `no-touch-required` is explicitly set. This
+server-side policy does not itself configure or prompt for a PIN; enroll the
+client key using `ssh-keygen -O verify-required` and use a compatible agent.
+
+Only use `no-touch-required` for keys that were intentionally created without touch
 protection. Once the option is set, pam_rssh logs at debug level that user
 presence is not enforced for that key. If the same key appears on several
 lines, the first matching line decides. As with sshd, whoever can write the

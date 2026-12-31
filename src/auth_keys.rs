@@ -27,6 +27,8 @@ pub struct AuthorizedKey {
     /// user-presence bit is clear, i.e. the key was created with
     /// `ssh-keygen -O no-touch-required` and signed without a touch.
     pub no_touch_required: bool,
+    /// Require the signed FIDO user-verification flag (e.g. PIN or biometrics).
+    pub verify_required: bool,
 }
 
 impl AuthorizedKey {
@@ -35,6 +37,10 @@ impl AuthorizedKey {
     /// `authorized_keys` entry says `no-touch-required`.
     pub fn requires_user_presence(&self) -> bool {
         !self.no_touch_required
+    }
+
+    pub fn requires_user_verification(&self) -> bool {
+        self.verify_required
     }
 }
 
@@ -114,6 +120,7 @@ fn parse_line(line: &str) -> Result<AuthorizedKey, ErrType> {
         return Ok(AuthorizedKey {
             pubkey,
             no_touch_required: false,
+            verify_required: false,
         });
     }
     if rest.trim_start().is_empty() {
@@ -125,6 +132,7 @@ fn parse_line(line: &str) -> Result<AuthorizedKey, ErrType> {
     Ok(AuthorizedKey {
         pubkey,
         no_touch_required: has_key_option(&options, "no-touch-required"),
+        verify_required: has_key_option(&options, "verify-required"),
     })
 }
 
@@ -270,6 +278,29 @@ fn test_no_touch_required_option() {
     // Only the entries without the option require the presence bit.
     assert!(entries[0].requires_user_presence());
     assert!(!entries[1].requires_user_presence());
+}
+
+#[test]
+fn test_verify_required_option() {
+    let sk = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBRogHNAvK4P9f8EKulnxrF8SfKIdqNrIleHdj0wvAU5AAAADXNzaDpUb3VjaE9ubHk=";
+    let plain = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV";
+    let content = format!(
+        "{sk}\n\
+         verify-required {sk}\n\
+         no-touch-required,verify-required {sk}\n\
+         command=\"verify-required\" {sk}\n\
+         verify-required {plain}\n"
+    );
+    let entries = parse_content_of_authorized_keys(&content).unwrap();
+    assert_eq!(entries.len(), 5);
+    assert!(!entries[0].requires_user_verification());
+    assert!(entries[1].requires_user_verification());
+    assert!(entries[1].requires_user_presence());
+    assert!(entries[2].requires_user_verification());
+    assert!(!entries[2].requires_user_presence());
+    assert!(!entries[3].requires_user_verification());
+    // Retain the policy for non-FIDO keys so the verifier rejects them.
+    assert!(entries[4].requires_user_verification());
 }
 
 #[test]

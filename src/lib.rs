@@ -82,13 +82,14 @@ fn authenticate_via_agent(
     pubkey: &PublicKey,
     challenge: &Challenge,
     require_user_presence: bool,
+    require_user_verification: bool,
 ) -> Result<(), ErrType> {
     let data = match challenge {
         Challenge::Random => sign_verify::gen_challenge()?,
         Challenge::PamSshAgentAuth(req, session_id) => req.signed_data(session_id, pubkey)?,
     };
     let sig = agent.sign_data(&data, pubkey)?;
-    let verified = sign_verify::verify_signature(&data, pubkey, &sig, require_user_presence)?;
+    let verified = sign_verify::verify_signature(&data, pubkey, &sig, require_user_presence, require_user_verification)?;
     if verified {
         Ok(())
     } else {
@@ -293,7 +294,16 @@ impl PamHooks for PamRssh {
                 if let Err(e) = send_prompt() {
                     warn!("Key[{}]: {}: {:?}", i, RsshErr::SendPromptErr, e);
                 }
-                match authenticate_via_agent(&mut agent, &key, &challenge, authorized.requires_user_presence()) {
+                if authorized.requires_user_verification() {
+                    debug!("Key[{}] requires FIDO user verification", i);
+                }
+                match authenticate_via_agent(
+                    &mut agent,
+                    &key,
+                    &challenge,
+                    authorized.requires_user_presence(),
+                    authorized.requires_user_verification(),
+                ) {
                     Ok(_) => {
                         info!("Successful authentication");
                         return true;
@@ -374,7 +384,7 @@ mod tests {
             debug!("sig_ret={:?}", sig_ret);
             assert!(sig_ret.is_ok());
             let sig = sig_ret.unwrap();
-            let verify_ret = super::sign_verify::verify_signature(&data, &item, &sig, true);
+            let verify_ret = super::sign_verify::verify_signature(&data, &item, &sig, true, false);
             debug!("verify_ret={:?}", verify_ret);
             assert!(verify_ret.is_ok());
             assert!(verify_ret.unwrap());
@@ -392,7 +402,7 @@ mod tests {
         assert!(keys.len() > 0);
         for _ in 0..1000 {
             for item in &keys {
-                let auth_ret = super::authenticate_via_agent(&mut agent, &item, &super::Challenge::Random, true);
+                let auth_ret = super::authenticate_via_agent(&mut agent, &item, &super::Challenge::Random, true, false);
                 assert!(auth_ret.is_ok());
             }
         }
@@ -401,7 +411,7 @@ mod tests {
     #[test]
     fn authorized_keys_option_matching() {
         let content = concat!(
-            "no-touch-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBRogHNAvK4P9f8EKulnxrF8SfKIdqNrIleHdj0wvAU5AAAADXNzaDpUb3VjaE9ubHk=\n",
+            "no-touch-required,verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBRogHNAvK4P9f8EKulnxrF8SfKIdqNrIleHdj0wvAU5AAAADXNzaDpUb3VjaE9ubHk=\n",
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV\n",
         );
         let entries =
@@ -412,9 +422,11 @@ mod tests {
         let found = super::is_key_authorized(&entries[0].pubkey, &entries).unwrap();
         assert!(found.no_touch_required);
         assert!(!found.requires_user_presence());
+        assert!(found.requires_user_verification());
         let found = super::is_key_authorized(&entries[1].pubkey, &entries).unwrap();
         assert!(!found.no_touch_required);
         assert!(found.requires_user_presence());
+        assert!(!found.requires_user_verification());
 
         // A key that is not listed is rejected.
         let other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUX\n";
@@ -433,7 +445,7 @@ mod tests {
         let session_id = req.session_id(&super::sign_verify::gen_challenge().unwrap()).unwrap();
         let challenge = super::Challenge::PamSshAgentAuth(req, session_id);
         for item in &keys {
-            let auth_ret = super::authenticate_via_agent(&mut agent, &item, &challenge, true);
+            let auth_ret = super::authenticate_via_agent(&mut agent, &item, &challenge, true, false);
             assert!(auth_ret.is_ok());
         }
     }
