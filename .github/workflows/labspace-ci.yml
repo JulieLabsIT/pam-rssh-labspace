@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout (including pinned submodules)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
           persist-credentials: false
@@ -36,6 +36,11 @@ jobs:
 
       - name: Compile release
         run: cargo build --locked --release
+
+      - name: Static analysis (Clippy)
+        run: |
+          rustup component add clippy
+          cargo clippy --locked --release --all-targets
 
       - name: Run tests with an isolated SSH agent
         shell: bash
@@ -63,7 +68,7 @@ jobs:
           sha256sum target/release/libpam_rssh.so > target/release/libpam_rssh.so.sha256
 
       - name: Upload compiled module
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pam-rssh-labspace-linux-x86_64
           path: |

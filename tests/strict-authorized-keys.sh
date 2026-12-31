@@ -124,6 +124,27 @@ reject "external command able to return the authorized key"
 set_rule "$normal_rule authorized_keys_command=$module_dir/emit-key"
 reject "external command even with a valid explicit file"
 set_rule "$normal_rule"
+{ printf 'expiry-time="20000101" '; cat "$workdir/key.pub"; } | sudo tee "$file" >/dev/null
+reject "unsupported authorization option"
+{ cat "$workdir/key.pub"; printf 'malformed key line\n'; } | sudo tee "$file" >/dev/null
+reject "malformed policy after valid key"
+cat "$workdir/key.pub" "$workdir/key.pub" | sudo tee "$file" >/dev/null
+reject "duplicate public key"
+reset_file
+set_rule "$normal_rule fido2=touch"
+reject "software key prohibited by FIDO touch policy"
+set_rule "$normal_rule fido2=verify"
+reject "software key prohibited by FIDO verify policy"
+set_rule "$normal_rule fido2=unknown"
+reject "unknown FIDO policy"
+set_rule "$normal_rule fido2=touch fido2=verify"
+reject "duplicate FIDO policy"
+set_rule "$normal_rule ssh_agent_addr=127.0.0.1:1234"
+reject "explicit TCP agent"
+set_rule "$normal_rule"
+sudo chown root:root "$SSH_AUTH_SOCK"
+reject "foreign-owned agent socket"
+sudo chown "$username" "$SSH_AUTH_SOCK"
 echo "::group::Accept: valid policy after restoring fixtures"
 run_root
 echo "::endgroup::"

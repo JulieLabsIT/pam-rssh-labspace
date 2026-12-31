@@ -27,6 +27,7 @@ use self::error::RsshErr;
 use self::logger::ConsoleLogger;
 
 type ErrType = Box<dyn std::error::Error>;
+const MAX_SIGN_ATTEMPTS: usize = 3;
 
 struct PamRssh;
 pam_hooks!(PamRssh);
@@ -100,7 +101,7 @@ fn setup_syslog() -> Result<(), ErrType> {
 fn setup_logger() {
 
     if let Err(e) = setup_syslog() {
-        // Fall back to logging to stdout when the native syslog is unavailable.
+        // Fall back to logging to stderr when the native syslog is unavailable.
         log::set_boxed_logger(Box::new(ConsoleLogger)).ok();
         error!("Failed to set up syslog: {}", e);
     }
@@ -121,6 +122,7 @@ fn non_empty_option_check(kv: &Vec<&str>) -> Result<(), ErrType> {
 
 impl PamHooks for PamRssh {
     fn sm_authenticate(pamh: &mut PamHandle, args: Vec<&CStr>, _flags: PamFlag) -> PamResultCode {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         /* if (flags & pam::constants::PAM_SILENT) == 0 */
         {
             setup_logger();
@@ -129,6 +131,7 @@ impl PamHooks for PamRssh {
         let pam_vars = pam_items::PamItemsMap::new(&pamh);
         let mut ssh_agent_addr = String::new();
         let mut auth_key_file = String::new();
+        let mut fido_policy = auth_keys::FidoPolicy::PerKey;
         let mut cue = false;
         let mut request_challenge = false;
         let mut cue_prompt = "Please touch the device.".to_string();
@@ -163,6 +166,17 @@ impl PamHooks for PamRssh {
                     "authorized_keys_command" | "authorized_keys_command_user" => {
                         error!("External authorized key commands are disabled in the strict LabSpace build");
                         return Err(RsshErr::OptNameErr(kv[0].to_string()).into_ptr());
+                    }
+                    "fido2" => {
+                        non_empty_option_check(&kv)?;
+                        if fido_policy != auth_keys::FidoPolicy::PerKey {
+                            return Err(RsshErr::OptNameErr("duplicate fido2 policy".to_string()).into_ptr());
+                        }
+                        fido_policy = match kv[1] {
+                            "touch" => auth_keys::FidoPolicy::Touch,
+                            "verify" => auth_keys::FidoPolicy::Verify,
+                            _ => return Err(RsshErr::OptNameErr("invalid fido2 policy".to_string()).into_ptr()),
+                        };
                     }
                     "cue" => cue = true,
                     "cue_prompt" => {
@@ -201,7 +215,7 @@ impl PamHooks for PamRssh {
                 addr_from_env = a;
                 ssh_agent_addr = addr_from_env.to_str().unwrap_or("").to_string();
             }
-            debug!("SSH-Agent address: {}", ssh_agent_addr);
+            debug!("SSH-Agent address: {:?}", ssh_agent_addr);
             if ssh_agent_addr.is_empty() {
                 error!("SSH agent socket address not configured");
                 return PamResultCode::PAM_AUTHINFO_UNAVAIL;
@@ -215,7 +229,7 @@ impl PamHooks for PamRssh {
         }
 
         let authorized_keys_result = read_authorized_keys(&auth_key_file);
-        let authorized_keys = match authorized_keys_result {
+        let mut authorized_keys = match authorized_keys_result {
             Ok(u) => {
                 info!("Got {} entries from authorized_keys", u.len());
                 u
@@ -226,6 +240,23 @@ impl PamHooks for PamRssh {
             }
         };
         
+        if let Err(e) = auth_keys::enforce_fido_policy(&mut authorized_keys, fido_policy) {
+            error!("Authorization file violates the configured FIDO2 policy: {}", e);
+            return PamResultCode::PAM_CRED_INSUFFICIENT;
+        }
+        let lookup_uid = || -> Result<u32, ErrType> {
+            let user = get_username_from_pam(pamh)?;
+            let account = pwd::Passwd::from_name(user)?.ok_or(RsshErr::GetUidErr)?;
+            Ok(account.uid)
+        };
+        let expected_uid = match lookup_uid() {
+            Ok(uid) => uid,
+            Err(e) => {
+                error!("Cannot resolve PAM user UID: {}", e);
+                return PamResultCode::PAM_AUTHINFO_UNAVAIL;
+            }
+        };
+
         let challenge = if request_challenge {
             // One request for every key tried, as pam_ssh_agent_auth does.
             let built = || -> Result<Challenge, ErrType> {
@@ -260,9 +291,10 @@ impl PamHooks for PamRssh {
             Ok(())
         };
 
-        let mut agent = ssh_agent_auth::AgentClient::new(ssh_agent_addr.as_str());
+        let mut agent = ssh_agent_auth::AgentClient::for_user(ssh_agent_addr.as_str(), expected_uid);
         let result = agent.list_identities().map(|client_keys| {
             debug!("SSH-Agent reports {} keys", client_keys.len());
+            let mut sign_attempts = 0;
             for (i, key) in client_keys.iter().enumerate() {
                 let authorized = match is_key_authorized(&key, &authorized_keys) {
                     Some(entry) => entry,
@@ -271,6 +303,11 @@ impl PamHooks for PamRssh {
                         continue;
                     }
                 };
+                if sign_attempts >= MAX_SIGN_ATTEMPTS {
+                    warn!("Maximum signing attempts reached");
+                    break;
+                }
+                sign_attempts += 1;
                 debug!("Key[{}] is authorized", i);
                 if authorized.no_touch_required {
                     debug!(
@@ -315,11 +352,11 @@ impl PamHooks for PamRssh {
                 PamResultCode::PAM_AUTH_ERR
             }
         }
+        })).unwrap_or(PamResultCode::PAM_SYSTEM_ERR)
     }
 
     // Always return PAM_SUCCESS for sm_setcred, just like pam-u2f
     fn sm_setcred(_pamh: &mut PamHandle, _args: Vec<&CStr>, _flags: PamFlag) -> PamResultCode {
-        info!("set-credentials is not implemented");
         PamResultCode::PAM_SUCCESS
     }
 }

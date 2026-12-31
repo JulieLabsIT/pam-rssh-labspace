@@ -1,4 +1,5 @@
 use log::*;
+use std::collections::HashSet;
 use base64::{Engine as _, engine::general_purpose};
 use ssh_agent::proto::KeyTypeEnum;
 use super::{trusted_keys, wire};
@@ -36,7 +37,7 @@ impl AuthorizedKey {
 }
 
 fn parse_pubkey_fields(line: &str) -> Result<PublicKey, ErrType> {
-    let mut fields = line.split_whitespace();
+    let mut fields = line.split_ascii_whitespace();
     if let Some(algo) = fields.next() {
         if let Some(b64key) = fields.next() {
             let b64trimmed = b64key.trim_end();
@@ -57,104 +58,86 @@ fn parse_pubkey_fields(line: &str) -> Result<PublicKey, ErrType> {
     return Err(RsshErr::ParsePubkeyErr.into_ptr());
 }
 
-// Based on sshkey_advance_past_options() in https://github.com/openssh/openssh-portable/blob/master/authfile.c
-// Returns the options part of the line and the rest that starts with the key.
-fn split_options(line: &str) -> Result<(&str, &str), ErrType> {
-    let mut it = line.char_indices();
-    let mut quote = false;
-    while let Some((idx, ch)) = it.next() {
-        if (ch == ' ' || ch == '\t') && !quote {
-            return Ok((&line[..idx], &line[idx + ch.len_utf8()..]));
-        }
-        if ch == '\\' {
-            // skip one character after escape symbol
-            it.next();
-        } else if ch == '"' {
-            quote = !quote;
-        }
-    }
-    if quote {
-        Err(RsshErr::ParsePubkeyErr.into_ptr())
-    } else {
-        Ok((line, ""))
-    }
+pub fn is_fido_key(key: &PublicKey) -> bool {
+    matches!(key, PublicKey::SkEd25519(_) | PublicKey::SkEcDsa(_))
 }
 
-// Split the comma separated options of an authorized_keys entry, honoring
-// quotes and backslash escapes the same way sshd's opt_dequote() does. Values
-// are kept with their `name=value` form; only names are interpreted here.
-fn parse_key_options(options: &str) -> Result<Vec<String>, ErrType> {
-    let mut tokens: Vec<String> = vec![];
-    let mut current = String::new();
-    let mut quote = false;
-    let mut it = options.chars();
-    while let Some(ch) = it.next() {
-        match ch {
-            '\\' => match it.next() {
-                Some(escaped) => current.push(escaped),
-                None => return Err(RsshErr::ParsePubkeyErr.into_ptr()),
-            },
-            '"' => quote = !quote,
-            ',' if !quote => tokens.push(std::mem::take(&mut current)),
-            _ => current.push(ch),
-        }
-    }
-    if quote {
-        return Err(RsshErr::ParsePubkeyErr.into_ptr());
-    }
-    tokens.push(current);
-    Ok(tokens)
-}
-
-fn has_key_option(options: &[String], name: &str) -> bool {
-    options.iter().any(|option| option.trim() == name)
-}
-
+/// This is a dedicated PAM policy, not the sshd authorized_keys language.
+/// Only the two exact, implemented flags are accepted. Unknown options,
+/// duplicate flags and ambiguous syntax invalidate the complete policy file.
 fn parse_line(line: &str) -> Result<AuthorizedKey, ErrType> {
-    let (options, rest) = split_options(line)?;
-    // A line without options starts with the key type itself.
     if let Ok(pubkey) = parse_pubkey_fields(line) {
-        return Ok(AuthorizedKey {
-            pubkey,
-            no_touch_required: false,
-            verify_required: false,
-        });
+        return Ok(AuthorizedKey { pubkey, no_touch_required: false, verify_required: false });
     }
-    if rest.trim_start().is_empty() {
-        // Options without a key, or a malformed line: skip it.
+    let mut fields = line.splitn(2, |c: char| c == ' ' || c == '\t');
+    let options = fields.next().ok_or(RsshErr::ParsePubkeyErr)?;
+    let rest = fields.next().ok_or(RsshErr::ParsePubkeyErr)?;
+    let pubkey = parse_pubkey_fields(rest)?;
+    if !is_fido_key(&pubkey) {
         return Err(RsshErr::ParsePubkeyErr.into_ptr());
     }
-    let pubkey = parse_pubkey_fields(rest.trim_start())?;
-    let options = parse_key_options(options)?;
-    Ok(AuthorizedKey {
-        pubkey,
-        no_touch_required: has_key_option(&options, "no-touch-required"),
-        verify_required: has_key_option(&options, "verify-required"),
-    })
+    let mut no_touch_required = false;
+    let mut verify_required = false;
+    for option in options.split(',') {
+        match option {
+            "no-touch-required" if !no_touch_required => no_touch_required = true,
+            "verify-required" if !verify_required => verify_required = true,
+            _ => return Err(RsshErr::ParsePubkeyErr.into_ptr()),
+        }
+    }
+    Ok(AuthorizedKey { pubkey, no_touch_required, verify_required })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FidoPolicy {
+    PerKey,
+    Touch,
+    Verify,
+}
+
+/// Enforce the administrator's global FIDO policy on every entry, rather than
+/// falling back to a weaker key or silently changing a no-touch policy.
+pub fn enforce_fido_policy(entries: &mut [AuthorizedKey], policy: FidoPolicy) -> Result<(), ErrType> {
+    if policy == FidoPolicy::PerKey {
+        return Ok(());
+    }
+    for entry in entries.iter_mut() {
+        if !is_fido_key(&entry.pubkey) || entry.no_touch_required {
+            return Err(RsshErr::ParsePubkeyErr.into_ptr());
+        }
+        if policy == FidoPolicy::Verify {
+            entry.verify_required = true;
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_content_of_authorized_keys(content: &str) -> Result<Vec<AuthorizedKey>, ErrType> {
-    if content.len() > trusted_keys::MAX_FILE_BYTES {
+    if content.len() > trusted_keys::MAX_FILE_BYTES || content.contains('\0') {
         return Err(RsshErr::ParsePubkeyErr.into_ptr());
     }
     let mut res: Vec<AuthorizedKey> = vec![];
-    for line in content.lines() {
+    let mut seen = HashSet::new();
+    for (index, line) in content.lines().enumerate() {
         if line.len() > trusted_keys::MAX_LINE_BYTES {
             return Err(RsshErr::ParsePubkeyErr.into_ptr());
         }
-        let trimed = line.trim_start();
-        if trimed.is_empty() || trimed.starts_with("#") {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("#") {
             continue;
         }
-        match parse_line(trimed) {
-            Ok(entry) => {
-                if res.len() >= trusted_keys::MAX_ENTRIES {
-                    return Err(RsshErr::ParsePubkeyErr.into_ptr());
-                }
-                res.push(entry);
-            }
-            Err(e) => debug!("Failed to parse authorized_keys line: {}", e.as_ref()),
+        let entry = parse_line(trimmed).map_err(|e| {
+            error!("Invalid or unsupported authorization policy at line {}", index + 1);
+            e
+        })?;
+        if res.len() >= trusted_keys::MAX_ENTRIES || !seen.insert(entry.pubkey.clone()) {
+            error!("Duplicate key or too many keys in authorization policy at line {}", index + 1);
+            return Err(RsshErr::ParsePubkeyErr.into_ptr());
         }
+        res.push(entry);
+    }
+    if res.is_empty() {
+        return Err(RsshErr::ParsePubkeyErr.into_ptr());
     }
     Ok(res)
 }
@@ -164,107 +147,76 @@ pub fn parse_authorized_keys(filename: &str) -> Result<Vec<AuthorizedKey>, ErrTy
     parse_content_of_authorized_keys(&content)
 }
 
+#[cfg(test)]
+const SK: &str = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBRogHNAvK4P9f8EKulnxrF8SfKIdqNrIleHdj0wvAU5AAAADXNzaDpUb3VjaE9ubHk=";
+#[cfg(test)]
+const PLAIN: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV";
+
 #[test]
-fn test_split_options() {
-    let skip = |line: &str| split_options(line).map(|(_, rest)| rest.to_string());
-    assert_eq!(split_options("opt key comment").unwrap(), ("opt", "key comment"));
-    assert_eq!(skip("opt key comment").unwrap(), "key comment");
-    assert_eq!(skip("a=b,c=d key comment").unwrap(), "key comment");
-    assert_eq!(
-        skip("a=b,x=\"\t\",c=\"d key\"\t key2 comment").unwrap(),
-        " key2 comment"
-    );
-    assert_eq!(skip("ee").unwrap(), "");
-    assert_eq!(skip("").unwrap(), "");
-    assert_eq!(skip("a=\"").is_err(), true);
-    assert_eq!(skip("a=\" k").is_err(), true);
-    assert_eq!(skip("a=\\\"").unwrap(), "");
-    assert_eq!(skip("a=\"\\\"\" k").unwrap(), "k");
-    assert_eq!(skip("a=\"\\\\\" k").unwrap(), "k");
+fn test_authorized_fido_flags() {
+    let parse = |options: &str| parse_content_of_authorized_keys(&format!("{} {}", options, SK)).unwrap();
+    let default = parse_content_of_authorized_keys(SK).unwrap();
+    assert!(default[0].requires_user_presence());
+    assert!(!default[0].requires_user_verification());
+    let touchless = parse("no-touch-required");
+    assert!(!touchless[0].requires_user_presence());
+    let uv = parse("verify-required");
+    assert!(uv[0].requires_user_presence());
+    assert!(uv[0].requires_user_verification());
+    let both = parse("no-touch-required,verify-required");
+    assert!(!both[0].requires_user_presence());
+    assert!(both[0].requires_user_verification());
 }
 
 #[test]
-fn test_parse_key_options() {
-    assert_eq!(
-        parse_key_options("no-touch-required").unwrap(),
-        vec!["no-touch-required".to_string()]
-    );
-    assert_eq!(
-        parse_key_options("a=b,c=\"d,e\",no-touch-required").unwrap(),
-        vec![
-            "a=b".to_string(),
-            "c=d,e".to_string(),
-            "no-touch-required".to_string()
-        ]
-    );
-    // The option name inside a value must not enable it.
-    assert_eq!(
-        parse_key_options("command=\"no-touch-required\"").unwrap(),
-        vec!["command=no-touch-required".to_string()]
-    );
-    assert!(parse_key_options("a=\"unterminated").is_err());
-    assert!(parse_key_options("a=c\\").is_err());
+fn rejects_unsupported_options_and_malformed_policy() {
+    for option in ["verify-requred", "from=\"192.0.2.1\"", "expiry-time=\"20000101\"",
+                   "cert-authority", "restrict", "command=\"verify-required\"",
+                   "verify-required,verify-required", ",no-touch-required", "no-touch-required,",
+                   "\"verify-required\"", "verify\\-required"] {
+        assert!(parse_content_of_authorized_keys(&format!("{} {}", option, SK)).is_err(), "{}", option);
+    }
+    for option in ["verify-required", "no-touch-required"] {
+        assert!(parse_content_of_authorized_keys(&format!("{} {}", option, PLAIN)).is_err());
+    }
+    // A bad line must not silently disappear and leave a permissive entry.
+    assert!(parse_content_of_authorized_keys(&format!("{}\nssh-ed25519 invalid", SK)).is_err());
+    assert!(parse_content_of_authorized_keys("# no keys\n").is_err());
+    assert!(parse_content_of_authorized_keys(&format!("{}\0", SK)).is_err());
 }
 
 #[test]
-fn test_no_touch_required_option() {
-    let sk = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBRogHNAvK4P9f8EKulnxrF8SfKIdqNrIleHdj0wvAU5AAAADXNzaDpUb3VjaE9ubHk=";
-    let plain = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV";
-    let content = format!(
-        "{sk}\n\
-         no-touch-required {sk}\n\
-         command=\"echo no-touch-required\",no-touch-required {sk}\n\
-         command=\"no-touch-required\" {plain}\n\
-         ,,no-touch-required,, {plain}\n"
-    );
-    let entries = parse_content_of_authorized_keys(&content).unwrap();
-    assert_eq!(entries.len(), 5);
-    let no_touch: Vec<bool> = entries.iter().map(|e| e.no_touch_required).collect();
-    assert_eq!(no_touch, vec![false, true, true, false, true]);
-    // Only the entries without the option require the presence bit.
-    assert!(entries[0].requires_user_presence());
-    assert!(!entries[1].requires_user_presence());
+fn rejects_duplicate_keys_even_with_different_policy() {
+    for content in [format!("{}\n{}", SK, SK),
+                    format!("{}\nverify-required {}", SK, SK),
+                    format!("verify-required {}\nno-touch-required {}", SK, SK)] {
+        assert!(parse_content_of_authorized_keys(&content).is_err());
+    }
 }
 
 #[test]
-fn test_verify_required_option() {
-    let sk = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBRogHNAvK4P9f8EKulnxrF8SfKIdqNrIleHdj0wvAU5AAAADXNzaDpUb3VjaE9ubHk=";
-    let plain = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV";
-    let content = format!(
-        "{sk}\n\
-         verify-required {sk}\n\
-         no-touch-required,verify-required {sk}\n\
-         command=\"verify-required\" {sk}\n\
-         verify-required {plain}\n"
-    );
-    let entries = parse_content_of_authorized_keys(&content).unwrap();
-    assert_eq!(entries.len(), 5);
-    assert!(!entries[0].requires_user_verification());
-    assert!(entries[1].requires_user_verification());
-    assert!(entries[1].requires_user_presence());
-    assert!(entries[2].requires_user_verification());
-    assert!(!entries[2].requires_user_presence());
-    assert!(!entries[3].requires_user_verification());
-    // Retain the policy for non-FIDO keys so the verifier rejects them.
-    assert!(entries[4].requires_user_verification());
+fn global_fido_policy_never_downgrades() {
+    let mut keys = parse_content_of_authorized_keys(SK).unwrap();
+    enforce_fido_policy(&mut keys, FidoPolicy::Touch).unwrap();
+    assert!(keys[0].requires_user_presence());
+    assert!(!keys[0].requires_user_verification());
+    enforce_fido_policy(&mut keys, FidoPolicy::Verify).unwrap();
+    assert!(keys[0].requires_user_verification());
+    enforce_fido_policy(&mut keys, FidoPolicy::Touch).unwrap();
+    assert!(keys[0].requires_user_verification());
+    let mut plain = parse_content_of_authorized_keys(PLAIN).unwrap();
+    assert!(enforce_fido_policy(&mut plain, FidoPolicy::Touch).is_err());
+    assert!(enforce_fido_policy(&mut plain, FidoPolicy::Verify).is_err());
+    let mut weaker = parse_content_of_authorized_keys(&format!("no-touch-required {}", SK)).unwrap();
+    assert!(enforce_fido_policy(&mut weaker, FidoPolicy::Touch).is_err());
+    assert!(enforce_fido_policy(&mut weaker, FidoPolicy::Verify).is_err());
 }
 
 #[test]
 fn test_parse_authorized_keys() {
-    let _ = log::set_boxed_logger(Box::new(super::logger::ConsoleLogger))
-        .map(|()| log::set_max_level(log::LevelFilter::Debug));
-    let mut content = concat!(
-        "ssh-ed25519  InvalidBase64\n",
-        "ssh-ed25519  AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV   \n",
-        "  some_opt   ssh-ed25519  AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV my key\n",
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV\tmy key\n",
-        " ssh-ed25519\tAAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV\tmy key\n",
-        "  #ssh-ed25519\tAAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV\tmy key\n",
-        "#comment\n",
-    );
-    assert_eq!(parse_content_of_authorized_keys(content).unwrap().len(), 4);
-
-    content = concat!(
+    let one = format!("# comment\n  {}\tmy key\n", PLAIN);
+    assert_eq!(parse_content_of_authorized_keys(&one).unwrap().len(), 1);
+    let content = concat!(
         "sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBOs1kRdss9EmY9MPMA/e5HC10mtxnkXbU6wSdlIMugAweQc7ckFPvY+y1F86Z2eR4X42Qo/85bMDjlM/2BAJqbYAAAAEc3NoOg== test@n\n",
         "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBRogHNAvK4P9f8EKulnxrF8SfKIdqNrIleHdj0wvAU5AAAADXNzaDpUb3VjaE9ubHk=    \n",
         "ssh-rsa              AAAAB3NzaC1yc2EAAAADAQABAAABgQCx3nZIDXpjn68tl0McPq8WCoTio1iVaAlAE7NnQRn9js8+T/dhiE1s4T7qMqf3iSNDzfq/qY8paAWips5z8t/Soy2x5xTcSWBX2zoCcM1H4R/jYcnfUTvfsTfjCVkUiQxX3wkyThe5biU/NjrB92NbQH6ZFf53SjXL6ax/9Q1e5938uKQnE+bBBHDBPBixRQzGT6NbTiegjDf6tyQaKNzPhATTlAqDaQzUIVHvoVPuJ2hT7OiDr72wwdrnIkobKtykbrGITobd4XujhIMje024gqlTucWUzA91m2LgBx4pfOzYlVUZcXorVAL0wpTPN4ursiEEtU/kYZN5xUDX1anp0GeNK74SBvUfq8mm9nx7evPMEH9Cdl3SFa9oQsqOSOHJNICW6svfaDweGTsI51KJptSuF1jq/V9VlLZmIOFezPEXiM13Q6ZqAigzPBggzNI4KgtSzztFnEKwvV1RO/GfaMn5xp2Cdovpfb0FhIsZ7i6wTXCk4ZqfvUDuKRoDE+k=\n",
@@ -277,14 +229,22 @@ fn test_parse_authorized_keys() {
 #[test]
 fn rejects_oversized_key_content() {
     assert!(parse_content_of_authorized_keys(&" ".repeat(trusted_keys::MAX_LINE_BYTES + 1)).is_err());
-    let line = "# comment\n";
-    assert!(parse_content_of_authorized_keys(&line.repeat(trusted_keys::MAX_FILE_BYTES)).is_err());
+    assert!(parse_content_of_authorized_keys(&"# comment\n".repeat(trusted_keys::MAX_FILE_BYTES)).is_err());
 }
 
 #[test]
-fn rejects_excessive_key_entries() {
-    let line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV\n";
-    assert_eq!(parse_content_of_authorized_keys(&line.repeat(trusted_keys::MAX_ENTRIES)).unwrap().len(),
-               trusted_keys::MAX_ENTRIES);
-    assert!(parse_content_of_authorized_keys(&line.repeat(trusted_keys::MAX_ENTRIES + 1)).is_err());
+fn rejects_excessive_unique_key_entries() {
+    use ssh_agent::proto::{to_bytes, public_key::Ed25519PublicKey};
+    let mut content = String::new();
+    for i in 0..=trusted_keys::MAX_ENTRIES {
+        let mut bytes = vec![0u8; 32];
+        bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let key = PublicKey::Ed25519(Ed25519PublicKey { enc_a: bytes });
+        let blob = general_purpose::STANDARD.encode(to_bytes(&key).unwrap());
+        content.push_str(&format!("ssh-ed25519 {}\n", blob));
+        if i + 1 == trusted_keys::MAX_ENTRIES {
+            assert_eq!(parse_content_of_authorized_keys(&content).unwrap().len(), trusted_keys::MAX_ENTRIES);
+        }
+    }
+    assert!(parse_content_of_authorized_keys(&content).is_err());
 }

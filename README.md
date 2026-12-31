@@ -194,11 +194,14 @@ not used for incoming authentication data.
 - Connection and identity request: 5 seconds; signature request: 60 seconds
   (including the time to enter a PIN or touch the hardware token).
 - These are wall-clock exchange deadlines, not per-packet idle timers.
-  Linux Unix socket connection establishment is also bounded; on other Unix
-  systems the native Unix socket connect call is still blocking.
+  A cumulative 65-second agent I/O budget covers all exchanges, including
+  connection establishment on Linux. It is not a deadline for all PAM work.
+- At most three authorized, distinct identities are asked to sign.
 - Failed exchanges close the stream, and signature requests are not replayed.
-- Explicitly configured numeric TCP addresses remain supported, but ordinary
-  SSH agent forwarding should use a local Unix socket.
+- Only absolute Unix-domain socket paths are accepted. TCP agents are disabled.
+  The socket file must belong to PAM_USER and must not be a symlink.
+  Linux SO_PEERCRED must report the same UID after connection and before any
+  protocol message is sent. The preliminary pathname check is not race-free.
 
 These limits are deliberately conservative. Unsupported key formats are
 ignored in agent identity lists. Invalid responses fail authentication.
@@ -211,7 +214,8 @@ The following arguments are supported:
 
 - `loglevel=<off|error|warn|info|debug|trace>` Select the level of messages logged to syslog. Defaults to `warn`.
 - `debug` Equivalent to `loglevel=debug`. 
-- `ssh_agent_addr=<IP:port or UNIX domain address>` Explicit administrator-configured address of ssh-agent. If omitted, `SSH_AUTH_SOCK` must be an absolute Unix socket path; TCP addresses are not accepted from the environment.
+- `ssh_agent_addr=<absolute Unix socket path>` Explicit administrator-configured socket path (optionally `unix:` prefixed). If omitted, `SSH_AUTH_SOCK` must be an absolute Unix socket path. TCP is not supported.
+- `fido2=<touch|verify>` Require all entries in the dedicated key file to be FIDO security keys, and reject `no-touch-required`. `verify` additionally requires the signed UV flag for every entry; `touch` preserves any stronger per-key UV requirement.
 - `auth_key_file=<absolute path>` Required single root-controlled key file; only the literal `${user}` placeholder is supported. See [Strict authorized key policy](#strict-authorized-key-policy-labspace).
 - `authorized_keys_command` and `authorized_keys_command_user` are disabled in this build.
 - `cue` Enable device interaction prompt. When enabled, displays a message reminding the user to touch their device during authentication.
@@ -228,13 +232,15 @@ auth sufficient libpam_rssh.so auth_key_file=/etc/authorized_keys/${user}.keys c
 
 The dedicated key file (`auth_key_file`) uses
 the OpenSSH `authorized_keys` format, so options may precede the key on the
-same line. Unknown options are ignored as before; the following options change
-how a signature is verified:
+same line, but is deliberately not the full sshd policy language. Only the two
+exact options below are recognized, and only on FIDO keys. Unknown or repeated
+options, malformed lines, duplicate public keys and empty policies invalidate
+the entire file. Do not copy sshd-only restrictions into this dedicated PAM file.
 
 - `no-touch-required` Accept a security-key signature whose FIDO user-presence
   bit is clear, i.e. a key created with `ssh-keygen -O no-touch-required` and
   signed without a touch. Applies to `sk-ssh-ed25519@openssh.com` and
-  `sk-ecdsa-sha2-nistp256@openssh.com` keys; other key types are unaffected.
+  `sk-ecdsa-sha2-nistp256@openssh.com` keys; the option is rejected on other key types.
 
   Without this option (the default, which matches OpenSSH's sshd) such a
   signature is rejected and an error mentioning the missing user presence is
@@ -258,10 +264,17 @@ client key using `ssh-keygen -O verify-required` and use a compatible agent.
 
 Only use `no-touch-required` for keys that were intentionally created without touch
 protection. Once the option is set, pam_rssh logs at debug level that user
-presence is not enforced for that key. If the same key appears on several
-lines, the first matching line decides. As with sshd, whoever can write the
-key file decides this option, so keep the file only writable by root (see
-the strict authorized key policy above).
+presence is not enforced for that key. The same key must not appear on more than one line. Keep the dedicated file
+and its ancestors root-controlled (see the strict authorized key policy above).
+
+For production evaluation, use a separate FIDO credential configured for user
+verification, with `fido2=verify` and an isolated forwarded agent containing
+only the intended credential. The signed UV flag is not an attestation of
+hardware provenance. Agent forwarding exposes every available identity to
+requests from the remote host. `IdentitiesOnly` does not filter forwarded agent
+identities. Do not forward your everyday multi-key agent to a production VPS.
+Retain a tested password fallback and console recovery. See the
+[security review](docs/security-audit-v3.md) before deployment.
 
 ## Request Details for the Agent
 

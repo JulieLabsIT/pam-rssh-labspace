@@ -1,4 +1,5 @@
 use log::{Metadata, Record};
+use std::io::Write;
 
 pub struct ConsoleLogger;
 
@@ -9,7 +10,7 @@ impl log::Log for ConsoleLogger {
 
     fn log(&self, record: &Record) {
         if self.enabled(record.metadata()) {
-            println!("{} - {}", record.level(), record.args());
+            let _ = writeln!(std::io::stderr(), "{} - {}", record.level(), record.args());
         }
     }
 

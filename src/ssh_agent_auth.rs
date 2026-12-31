@@ -5,7 +5,8 @@ use ssh_agent::proto::signature;
 use ssh_agent::proto::{to_bytes, Message};
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::collections::HashSet;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -18,10 +19,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 // Leave enough time for Windows Hello, PIN entry and touching the key.
 const SIGN_TIMEOUT: Duration = Duration::from_secs(60);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(65);
 
 enum AgentStream {
     Unix(UnixStream),
-    Tcp(TcpStream),
 }
 
 fn timed_out() -> io::Error {
@@ -110,24 +111,53 @@ fn connect_unix(path: &str, _deadline: Instant) -> io::Result<UnixStream> {
     UnixStream::connect(path)
 }
 
+/// On Linux obtain credentials from the connected socket, not from a path
+/// supplied by the caller. This is checked before any SSH agent message is sent.
+#[cfg(target_os = "linux")]
+fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the live fd and the writable buffer/length remain valid for getsockopt.
+    let result = unsafe {
+        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED,
+            &mut credentials as *mut libc::ucred as *mut libc::c_void, &mut len)
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<libc::ucred>() || credentials.uid != expected_uid {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SSH agent peer UID does not match PAM_USER"));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_peer_uid(_stream: &UnixStream, _expected_uid: u32) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "SSH agent peer verification requires Linux"))
+}
+
+fn socket_path(addr: &str) -> io::Result<&str> {
+    let path = addr.strip_prefix("unix:").unwrap_or(addr);
+    if !path.starts_with('/') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "SSH agent must be an absolute Unix socket"));
+    }
+    Ok(path)
+}
+
 impl AgentStream {
-    fn connect(addr: &str, deadline: Instant) -> io::Result<Self> {
+    fn connect(addr: &str, deadline: Instant, expected_uid: u32) -> io::Result<Self> {
+        let path = socket_path(addr)?;
+        // Reject non-sockets, final symlinks and foreign-owned socket files
+        // before connect. This is a preliminary check, not a race-free binding.
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_socket() || meta.uid() != expected_uid {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SSH agent socket is not owned by PAM_USER"));
+        }
         let timeout = remaining(deadline)?.min(CONNECT_TIMEOUT);
-        let connect_deadline = Instant::now() + timeout;
-        if let Some(path) = addr.strip_prefix("unix:") {
-            if !path.starts_with('/') {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "Unix socket path must be absolute"));
-            }
-            return Ok(Self::Unix(connect_unix(path, connect_deadline)?));
-        }
-        if addr.starts_with('/') {
-            return Ok(Self::Unix(connect_unix(addr, connect_deadline)?));
-        }
-        // TCP is only allowed when an administrator explicitly configured
-        // ssh_agent_addr. No DNS resolution is performed in the PAM process.
-        let address: SocketAddr = addr.parse()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid SSH agent address"))?;
-        Ok(Self::Tcp(TcpStream::connect_timeout(&address, timeout)?))
+        let stream = connect_unix(path, Instant::now() + timeout)?;
+        verify_peer_uid(&stream, expected_uid)?;
+        Ok(Self::Unix(stream))
     }
 
     fn read_exact_until(&mut self, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
@@ -135,7 +165,6 @@ impl AgentStream {
             let timeout = Some(remaining(deadline)?);
             let result = match self {
                 Self::Unix(s) => { s.set_read_timeout(timeout)?; s.read(buf) }
-                Self::Tcp(s) => { s.set_read_timeout(timeout)?; s.read(buf) }
             };
             match result {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "SSH agent closed connection")),
@@ -152,7 +181,6 @@ impl AgentStream {
             let timeout = Some(remaining(deadline)?);
             let result = match self {
                 Self::Unix(s) => { s.set_write_timeout(timeout)?; s.write(buf) }
-                Self::Tcp(s) => { s.set_write_timeout(timeout)?; s.write(buf) }
             };
             match result {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "SSH agent write failed")),
@@ -176,11 +204,18 @@ fn frame_length(header: [u8; 4]) -> io::Result<usize> {
 pub struct AgentClient<'a> {
     addr: &'a str,
     stream: Option<AgentStream>,
+    expected_uid: u32,
+    deadline: Instant,
 }
 
 impl<'a> AgentClient<'a> {
+    #[cfg(test)]
     pub fn new(addr: &str) -> AgentClient<'_> {
-        AgentClient { addr, stream: None }
+        AgentClient::for_user(addr, unsafe { libc::getuid() })
+    }
+
+    pub fn for_user(addr: &str, expected_uid: u32) -> AgentClient<'_> {
+        AgentClient { addr, stream: None, expected_uid, deadline: Instant::now() + AUTH_TIMEOUT }
     }
 
     fn read_message(stream: &mut AgentStream, deadline: Instant) -> Result<Message, ErrType> {
@@ -205,9 +240,13 @@ impl<'a> AgentClient<'a> {
     }
 
     fn call_agent(&mut self, cmd: &Message, timeout: Duration) -> Result<Message, ErrType> {
-        let deadline = Instant::now() + timeout;
+        let deadline = (Instant::now() + timeout).min(self.deadline);
+        if let Err(e) = remaining(deadline) {
+            self.stream = None;
+            return Err(e.into());
+        }
         if self.stream.is_none() {
-            self.stream = Some(AgentStream::connect(self.addr, deadline)?);
+            self.stream = Some(AgentStream::connect(self.addr, deadline, self.expected_uid)?);
         }
         let result: Result<Message, ErrType> = if let Some(stream) = self.stream.as_mut() {
             Self::write_message(stream, cmd, deadline)
@@ -227,11 +266,14 @@ impl<'a> AgentClient<'a> {
         match self.call_agent(&Message::RequestIdentities, LIST_TIMEOUT)? {
             Message::IdentitiesAnswer(keys) => {
                 let mut result = Vec::new();
+                let mut seen = HashSet::new();
                 for item in keys {
                     // Ignore unsupported key types (including certificates),
                     // but do not log full key material or arbitrary comments.
                     if let Ok(pubkey) = wire::public_key(&item.pubkey_blob) {
-                        result.push(pubkey);
+                        if seen.insert(pubkey.clone()) {
+                            result.push(pubkey);
+                        }
                     }
                 }
                 Ok(result)
@@ -304,4 +346,31 @@ mod tests {
         assert!(result.is_err());
         assert!(start.elapsed() < Duration::from_secs(3));
     }
+    #[test]
+    fn refuses_non_unix_agent_addresses() {
+        for address in ["127.0.0.1:1234", "[::1]:1234", "relative.sock", "unix:relative.sock"] {
+            assert!(socket_path(address).is_err());
+        }
+        assert_eq!(socket_path("unix:/tmp/agent.sock").unwrap(), "/tmp/agent.sock");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn validates_connected_peer_uid() {
+        let (client, _peer) = UnixStream::pair().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert!(verify_peer_uid(&client, uid).is_ok());
+        assert_eq!(verify_peer_uid(&client, uid.wrapping_add(1)).unwrap_err().kind(),
+                   io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn expired_authentication_budget_does_not_connect() {
+        let mut agent = AgentClient::new("/unavailable");
+        agent.deadline = Instant::now();
+        let err = agent.list_identities().unwrap_err();
+        assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::TimedOut);
+        assert!(agent.stream.is_none());
+    }
+
 }
