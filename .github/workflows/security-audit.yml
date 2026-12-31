@@ -1,0 +1,58 @@
+name: LabSpace Security Audit
+
+on:
+  push:
+    branches:
+      - 'security/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rustsec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned RustSec scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir=$(mktemp -d)
+          archive="$workdir/cargo-audit.tgz"
+          curl --fail --silent --show-error --location \
+            https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz \
+            --output "$archive"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$workdir"
+          mkdir -p "$RUNNER_TEMP/rustsec-bin"
+          install -m 0755 "$workdir/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit" "$RUNNER_TEMP/rustsec-bin/cargo-audit"
+          echo "$RUNNER_TEMP/rustsec-bin" >> "$GITHUB_PATH"
+          rm -rf "$workdir"
+
+      - name: Audit locked dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo audit --version
+          test -f Cargo.lock
+          mkdir -p security-reports
+          status=0
+          cargo audit --file Cargo.lock --json > security-reports/rustsec.json || status=$?
+          jq -e 'has("vulnerabilities") and has("warnings")' security-reports/rustsec.json >/dev/null
+          jq '{database, lockfile, vulnerabilities, warnings}' security-reports/rustsec.json
+          exit "$status"
+
+      - name: Publish audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: labspace-rustsec-report
+          path: security-reports/rustsec.json
+          if-no-files-found: warn
+          retention-days: 14
