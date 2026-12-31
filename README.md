@@ -8,7 +8,7 @@ This project is developed in Rust language to minimize security flaws.
 
 ## Development Status
 
-It's ready for production use, and has been tested on production servers for over a year. More tests and feedback are welcome.
+This LabSpace fork contains experimental security hardening. The upstream project has been used on production servers, but this fork requires independent review and deployment testing. The strict authorization policy in this branch is Linux-only.
 
 Currently supported SSH public key types:
 - RSA (with SHA256 digest)
@@ -104,10 +104,19 @@ RPM_TARGET=x86_64_v2 ./packaging/rpm/build.sh
 
 ## Config
 
-Add the following line to `/etc/pam.d/sudo` (place it before existing rules):
+First prepare a separate, administrator-controlled public-key file for each authorized user:
+
+```sh
+sudo install -d -o root -g root -m 0755 /etc/authorized_keys
+sudo install -o root -g root -m 0644 julie.pub /etc/authorized_keys/julie.keys
+```
+
+Test the module with a dedicated PAM service before using it for sudo. Keep a
+root recovery shell open when editing PAM. Place the rule before the existing
+authentication rules, preserving the password fallback:
 
 ```
-auth sufficient libpam_rssh.so
+auth sufficient libpam_rssh.so auth_key_file=/etc/authorized_keys/${user}.keys
 ```
 
 Then edit sudoers with `visudo` command. Add the following line: (It makes `sudo` keep the environment variable, so this module can communicate with ssh-agent)
@@ -121,15 +130,55 @@ Start a ssh-agent on your client, then add your keys with `ssh-add`.
 Try to ssh to your server with forwarded agent (-A option), and make a `sudo` there. 
 
 
-## Security Notice
+## Strict authorized key policy (LabSpace)
 
-The default public key authorization file used by pam_rssh is `~/.ssh/authorized_keys`. Typically, this file is writable to users, meaning any program executed by the user can modify it. This enables malicious programs to exploit the file and gain root privileges via `sudo` without the user's knowledge.
+This is an intentional compatibility change from upstream and the previous
+LabSpace builds. A PAM service must provide a single explicit `auth_key_file`.
+The module no longer falls back to a user's home directory or allows
+`authorized_keys_command` / `authorized_keys_command_user`. The latter need a
+separate security review before being reintroduced. Missing or invalid sources
+fail module authentication; a PAM `sufficient` rule can still allow a separately
+configured password fallback.
 
-To mitigate this risk, you may configure the `auth_key_file` to a file only writable by root. This prevents unauthorized modifications and enhances system security. For example:
+- Use a dedicated file on a trusted local Linux filesystem, e.g.
+  `/etc/authorized_keys/${user}.keys`. Do not reuse the SSH login key file.
+- The file and every directory up to and including `/` must be owned by UID 0,
+  with no group/other write bit. Files may be root:root 0644 (also usable by
+  non-root pamtester) or 0600 (privileged PAM only); directories may be 0755
+  or more restrictive provided the calling service can open and traverse them.
+- No symbolic links in any component, no relative paths, empty components,
+  `.` or `..`; final object must be a regular file with exactly one hard link.
+  The implementation opens directories relative to checked descriptors using
+  `openat` and `O_NOFOLLOW` and validates metadata on the opened objects,
+  avoiding a pathname check followed by a separate reopen. The final file is
+  opened nonblocking so a FIFO cannot wait for a writer.
+- Configuration can use only the literal `${user}` placeholder in
+  `auth_key_file`. Usernames in the placeholder are limited to ASCII
+  letters, digits, dot, underscore, at sign and hyphen (not `.` or `..`).
+  Other PAM variable expansion remains unchanged for other options.
+- Limits: 4096 bytes per path, 64 components, 255 bytes per component,
+  256 KiB per file (checked both before and during the read), UTF-8 only,
+  32 KiB per line, and 1024 parsed entries.
+- Install a new root-owned file from a trusted source instead of simply
+  changing ownership of a previously user-writable inode. Prefer atomic
+  replacement by the administrator. The reader checks size and timestamps
+  again after reading to detect ordinary concurrent in-place edits.
+- The strict implementation currently refuses authentication on non-Linux
+  systems. Linux deployments must use trusted local filesystems with POSIX
+  permissions; non-POSIX ACLs, unusual filesystems, root or kernel compromise
+  and hostile mount namespaces are outside the guarantee.
 
-```
-auth sufficient libpam_rssh.so auth_key_file=/etc/authorized_keys/${user}.keys
-```
+The source is checked independently of the caller's SSH agent. This policy
+addresses authorization-file trust and bounded loading, not every possible
+PAM or SSH-agent threat. A forwarded agent remains a signing interface that
+the remote machine can use while the connection is active.
+
+The Linux CI runs unit tests and real `pamtester` integration tests in a
+temporary, dedicated PAM service (no changes to sudo configuration). It
+includes positive authentication with a software SSH agent and rejection
+of unsafe permissions, non-root ownership, symlinks, hard links, special
+files, invalid paths, and disabled sources. Hardware FIDO2 testing remains
+a separate deployment test.
 
 ## Agent protocol limits (LabSpace)
 
@@ -163,9 +212,8 @@ The following arguments are supported:
 - `loglevel=<off|error|warn|info|debug|trace>` Select the level of messages logged to syslog. Defaults to `warn`.
 - `debug` Equivalent to `loglevel=debug`. 
 - `ssh_agent_addr=<IP:port or UNIX domain address>` Explicit administrator-configured address of ssh-agent. If omitted, `SSH_AUTH_SOCK` must be an absolute Unix socket path; TCP addresses are not accepted from the environment.
-- `auth_key_file=<Path to authorized_keys>` Public keys allowed for user authentication. Defaults to `<home>/.ssh/authorized_keys`. `<home>` is read from system configuration, usually it expands to `/home/<username>`.
-- `authorized_keys_command=<Path to command>` A command to generate the authorized_keys. It takes a single argument, the username of the user being authenticated. The standard output of this command will be parsed as authorized_keys. The `auth_key_file` will be ignored if you specify this argument.
-- `authorized_keys_command_user=<Username>` The `authorized_keys_command` will be run as the user specified here. If this argument is omitted, the `authorized_keys_command` will be run as the user being authenticated.
+- `auth_key_file=<absolute path>` Required single root-controlled key file; only the literal `${user}` placeholder is supported. See [Strict authorized key policy](#strict-authorized-key-policy-labspace).
+- `authorized_keys_command` and `authorized_keys_command_user` are disabled in this build.
 - `cue` Enable device interaction prompt. When enabled, displays a message reminding the user to touch their device during authentication.
 - `[cue_prompt=<message>]` Set custom prompt message for device interaction. Default: "Please touch the device". Use square brackets to include spaces in the message.
 - `challenge=<random|pam_ssh_agent_auth>` What the ssh-agent is asked to sign. Defaults to `random`, 32 random bytes. `pam_ssh_agent_auth` sends the details of the request instead; see [Request Details for the Agent](#request-details-for-the-agent).
@@ -173,12 +221,12 @@ The following arguments are supported:
 Arguments should be appended to the PAM rule. For example:
 
 ```
-auth sufficient libpam_rssh.so debug authorized_keys_command=/usr/bin/sss_ssh_authorizedkeys authorized_keys_command_user=nobody cue [cue_prompt=The prompt message here]
+auth sufficient libpam_rssh.so auth_key_file=/etc/authorized_keys/${user}.keys cue [cue_prompt=The prompt message here]
 ```
 
 ## Authorized Keys File Options
 
-The key file (`auth_key_file` or the output of `authorized_keys_command`) uses
+The dedicated key file (`auth_key_file`) uses
 the OpenSSH `authorized_keys` format, so options may precede the key on the
 same line. Unknown options are ignored as before; the following options change
 how a signature is verified:
@@ -213,7 +261,7 @@ protection. Once the option is set, pam_rssh logs at debug level that user
 presence is not enforced for that key. If the same key appears on several
 lines, the first matching line decides. As with sshd, whoever can write the
 key file decides this option, so keep the file only writable by root (see
-the Security Notice above).
+the strict authorized key policy above).
 
 ## Request Details for the Agent
 
@@ -235,7 +283,7 @@ The command line is taken from the process's own arguments and the host name fro
 
 ## Use Variables in Arguments
 
-Certain variables can be used in arguments. Supported formats are `$var`, `${var}` and `${var:default value}`. For example:
+Certain variables can be used in arguments. Outside `auth_key_file`, supported formats are `$var`, `${var}` and `${var:default value}`. The key path accepts only `${user}`; the resulting path must meet the strict policy. For example:
 
 ```
 auth sufficient libpam_rssh.so auth_key_file=/data/${user}.keys

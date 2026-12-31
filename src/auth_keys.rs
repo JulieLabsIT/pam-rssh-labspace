@@ -1,18 +1,8 @@
 use log::*;
-#[link(name = "c")]
-extern "C" {
-    fn geteuid() -> u32;
-}
 use base64::{Engine as _, engine::general_purpose};
-use pwd::Passwd;
 use ssh_agent::proto::KeyTypeEnum;
-use super::wire;
+use super::{trusted_keys, wire};
 use ssh_agent::proto::public_key::PublicKey;
-
-use std::fs;
-use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
-use std::process::Command;
 
 use super::error::RsshErr;
 
@@ -143,15 +133,26 @@ fn parse_line(line: &str) -> Result<AuthorizedKey, ErrType> {
     })
 }
 
-pub fn parse_content_of_authorized_keys(content: &String) -> Result<Vec<AuthorizedKey>, ErrType> {
+pub fn parse_content_of_authorized_keys(content: &str) -> Result<Vec<AuthorizedKey>, ErrType> {
+    if content.len() > trusted_keys::MAX_FILE_BYTES {
+        return Err(RsshErr::ParsePubkeyErr.into_ptr());
+    }
     let mut res: Vec<AuthorizedKey> = vec![];
     for line in content.lines() {
+        if line.len() > trusted_keys::MAX_LINE_BYTES {
+            return Err(RsshErr::ParsePubkeyErr.into_ptr());
+        }
         let trimed = line.trim_start();
         if trimed.is_empty() || trimed.starts_with("#") {
             continue;
         }
         match parse_line(trimed) {
-            Ok(entry) => res.push(entry),
+            Ok(entry) => {
+                if res.len() >= trusted_keys::MAX_ENTRIES {
+                    return Err(RsshErr::ParsePubkeyErr.into_ptr());
+                }
+                res.push(entry);
+            }
             Err(e) => debug!("Failed to parse authorized_keys line: {}", e.as_ref()),
         }
     }
@@ -159,70 +160,8 @@ pub fn parse_content_of_authorized_keys(content: &String) -> Result<Vec<Authoriz
 }
 
 pub fn parse_authorized_keys(filename: &str) -> Result<Vec<AuthorizedKey>, ErrType> {
-    let content =
-        fs::read_to_string(filename).map_err(|_| RsshErr::FileReadErr(filename.to_string()))?;
+    let content = trusted_keys::read(filename)?;
     parse_content_of_authorized_keys(&content)
-}
-
-/// Home directory of `username` from the user database, or `/home/<username>` when the user
-/// cannot be looked up.
-fn home_dir(username: &str) -> String {
-    Passwd::from_name(username)
-        .ok()
-        .flatten()
-        .map(|passwd| {
-            debug!("Got home dir of user {}: {}", username, passwd.dir);
-            passwd.dir
-        })
-        .unwrap_or_else(|| format!("/home/{}", username))
-}
-
-/// Reads `<home>/.ssh/authorized_keys`.
-///
-/// Kept separate from `parse_user_authorized_keys` so tests can point it at a temporary
-/// directory instead of the home directory of the user running the tests.
-pub fn parse_authorized_keys_in_home(home: &str) -> Result<Vec<AuthorizedKey>, ErrType> {
-    debug!("Searching for authorized_keys in {}", home);
-    let path: PathBuf = [home, ".ssh", "authorized_keys"].iter().collect();
-    parse_authorized_keys(path.to_str().ok_or(RsshErr::GetHomeErr)?)
-}
-
-pub fn parse_user_authorized_keys(username: &str) -> Result<Vec<AuthorizedKey>, ErrType> {
-    parse_authorized_keys_in_home(&home_dir(username))
-}
-
-pub fn run_authorized_keys_cmd(auth_key_cmd: &str, auth_user: &str, run_user: &str) -> Result<String, ErrType> {
-    let uid;
-    let opt_p = Passwd::from_name(run_user)?;
-    if let Some(p) = opt_p {
-        uid = p.uid;
-    } else {
-        warn!("Failed to get the uid of `{}`", run_user);
-        return Err(RsshErr::GetUidErr.into_ptr());
-    };
-    let euid: u32;
-    unsafe {
-        euid = geteuid();
-    }
-    let mut cmd = Command::new(auth_key_cmd);
-    let cmd_with_arg;
-    if euid == 0 { // current user is root, setuid() is allowed
-        debug!("Current user is root, set uid to {}", uid);
-        cmd_with_arg = cmd.arg(auth_user).uid(uid);
-    } else {
-        cmd_with_arg = cmd.arg(auth_user);
-    }
-    let result = cmd_with_arg.output()?;
-    let status = result.status;
-    if !status.success() {
-        return Err(RsshErr::CmdExitErr(status.code()).into_ptr())
-    }
-    if let Ok(t) = String::from_utf8(result.stdout) {
-        debug!("Got authorized keys from command output, len={}", t.len());
-        Ok(t)
-    } else {
-        Err(RsshErr::CmdOutputDecodeErr.into_ptr())
-    }
 }
 
 #[test]
@@ -323,9 +262,7 @@ fn test_parse_authorized_keys() {
         "  #ssh-ed25519\tAAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV\tmy key\n",
         "#comment\n",
     );
-    let path = "/tmp/pam_rssh.test";
-    fs::write(path, content).unwrap();
-    assert_eq!(parse_authorized_keys(path).unwrap().len(), 4);
+    assert_eq!(parse_content_of_authorized_keys(content).unwrap().len(), 4);
 
     content = concat!(
         "sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBOs1kRdss9EmY9MPMA/e5HC10mtxnkXbU6wSdlIMugAweQc7ckFPvY+y1F86Z2eR4X42Qo/85bMDjlM/2BAJqbYAAAAEc3NoOg== test@n\n",
@@ -334,62 +271,20 @@ fn test_parse_authorized_keys() {
         "ecdsa-sha2-nistp256  AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBF279yp1qnjADnYs+muktz26HuNwznkDf6vQT6WKJ42GwD4GHhFLCj2CIL26qkroEynLAqt19XUMBnb/JGPCThw=    test\n",
         "ssh-dss AAAAB3NzaC1kc3MAAACBAOPA1udikQuPhCemarDkDj5ZIinN3quZty5Y0/APTdhOVQ8Ad5aJ7Bz0cCNzjeaTYrZh92nT8PJzIFnn/bT0sPcao8ApLu3OgeYdXx9tofw53o5bcUEkcVaKiSgVTYXIYTJmDFTTgTaQWNAjag+zcfZGRXVyuHfhOLYzIUuJEZmjAAAAFQDq6w2ThuInZSY3FEAynryDfNjAuwAAAIALvNCORC5qigYfNpqJ68P21GDQ3II9FeOa3zo4vV2h0htJb9OY8MpUEAMFyOuhtJ97OvbjjTBQY6WLycOwoJnsf8wZcVJFR5/R0DrVzil9sPLduAVkzrHGbH0ESAxWsymlLDWYywycCtCEFEGouyBNgsgzMgRycDPH2akQeX+vGAAAAIEAurSBK5tyWFvdGQUlhPQwmGnT4iGaYsElDLjRSFe4qNFJ1vJ+m8FEaoNudR0JLx/AtlyP2GNdDddnsxNvusr2x+uXzyc5PRKhZ82xSlGDSkrPPxDl4s24KE3c6jY8Lu5JZ/dEjjW2SsydY3nrlY12toLCtFAMMojcf0pNQMqnh6s= \n",
     );
-    fs::write(path, content).unwrap();
-    assert_eq!(parse_authorized_keys(path).unwrap().len(), 5);
+    assert_eq!(parse_content_of_authorized_keys(content).unwrap().len(), 5);
 }
 
 #[test]
-fn test_parse_authorized_keys_in_home() {
-    let home = std::env::temp_dir().join(format!("pam_rssh_home_{}", std::process::id()));
-    let ssh_dir = home.join(".ssh");
-    fs::create_dir_all(&ssh_dir).unwrap();
-    let content = concat!(
-        "no-touch-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBRogHNAvK4P9f8EKulnxrF8SfKIdqNrIleHdj0wvAU5AAAADXNzaDpUb3VjaE9ubHk=\n",
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV\n",
-    );
-    fs::write(ssh_dir.join("authorized_keys"), content).unwrap();
-    let keys = parse_authorized_keys_in_home(home.to_str().unwrap()).unwrap();
-    assert_eq!(keys.len(), 2);
-    assert!(keys[0].no_touch_required);
-    assert!(!keys[1].no_touch_required);
-    fs::remove_dir_all(&home).ok();
+fn rejects_oversized_key_content() {
+    assert!(parse_content_of_authorized_keys(&" ".repeat(trusted_keys::MAX_LINE_BYTES + 1)).is_err());
+    let line = "# comment\n";
+    assert!(parse_content_of_authorized_keys(&line.repeat(trusted_keys::MAX_FILE_BYTES)).is_err());
 }
 
 #[test]
-fn test_parse_user_authorized_keys_unknown_user() {
-    // Unknown users fall back to /home/<name>, which has no authorized_keys file here.
-    assert!(parse_user_authorized_keys("pam-rssh-no-such-user").is_err());
-}
-
-#[test]
-fn test_run_authorized_keys_cmd() {
-    let _ = log::set_boxed_logger(Box::new(super::logger::ConsoleLogger))
-        .map(|()| log::set_max_level(log::LevelFilter::Debug));
-    // let whoami = Passwd::current_user().unwrap().name;
-    let test_user = String::from("nobody");
-
-    let mut ret = run_authorized_keys_cmd("/bin/non-exist", "root", "root");
-    assert!(ret.is_err());
-    info!("err message: {}", ret.unwrap_err());
-
-    ret = run_authorized_keys_cmd("/bin/echo", "sb", "root");
-    assert!(ret.is_ok());
-    assert_eq!(ret.unwrap(), "sb\n");
-
-    ret = run_authorized_keys_cmd("/bin/echo", test_user.as_str(), test_user.as_str());
-    assert!(ret.is_ok());
-    assert_eq!(ret.unwrap(), test_user.clone() + "\n");
-
-    ret = run_authorized_keys_cmd("/bin/echo", "sb", "no_such_user");
-    assert!(ret.is_err());
-    let mut err = ret.unwrap_err();
-    info!("err message: {}", err);
-    assert!(matches!(err.downcast::<RsshErr>().unwrap().as_ref(), RsshErr::GetUidErr));
-
-    ret = run_authorized_keys_cmd("/bin/false", "sb", test_user.as_str());
-    assert!(ret.is_err());
-    err = ret.unwrap_err();
-    info!("err message: {}", err);
-    assert!(matches!(err.downcast::<RsshErr>().unwrap().as_ref(), RsshErr::CmdExitErr(Some(n)) if *n==1));
-
+fn rejects_excessive_key_entries() {
+    let line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV\n";
+    assert_eq!(parse_content_of_authorized_keys(&line.repeat(trusted_keys::MAX_ENTRIES)).unwrap().len(),
+               trusted_keys::MAX_ENTRIES);
+    assert!(parse_content_of_authorized_keys(&line.repeat(trusted_keys::MAX_ENTRIES + 1)).is_err());
 }

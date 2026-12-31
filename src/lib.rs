@@ -9,6 +9,7 @@ mod ssh_agent_auth;
 mod pam_items;
 mod request;
 mod wire;
+mod trusted_keys;
 
 use log::*;
 use pam::constants::{PamFlag, PamResultCode, PAM_TEXT_INFO};
@@ -44,30 +45,10 @@ fn get_username_from_pam(pamh: &PamHandle) -> Result<&str, ErrType> {
 }
 
 fn read_authorized_keys(
-    pamh: &PamHandle,
     auth_key_file: &str,
 ) -> Result<Vec<auth_keys::AuthorizedKey>, ErrType> {
-    if auth_key_file.is_empty() {
-        let user = get_username_from_pam(pamh)?;
-        info!("Reading authorized_keys of user `{}`", user);
-        auth_keys::parse_user_authorized_keys(&user)
-    } else {
-        info!("Reading configured authorized_keys file: {}", auth_key_file);
-        auth_keys::parse_authorized_keys(auth_key_file)
-    }
-}
-
-fn retrieve_authorized_keys_from_cmd(
-    pamh: &PamHandle,
-    auth_key_cmd: &str,
-    run_as_user: &str,
-) -> Result<Vec<auth_keys::AuthorizedKey>, ErrType> {
-    let auth_user = get_username_from_pam(pamh)?;
-    debug!("Run command `{}` as user `{}`", auth_key_cmd, run_as_user);
-    let content = auth_keys::run_authorized_keys_cmd(&auth_key_cmd,
-        auth_user,
-        if run_as_user.is_empty() { auth_user } else { run_as_user })?;
-    auth_keys::parse_content_of_authorized_keys(&content)
+    info!("Reading configured authorized_keys file: {}", auth_key_file);
+    auth_keys::parse_authorized_keys(auth_key_file)
 }
 
 /// What the agent is asked to sign.
@@ -148,8 +129,6 @@ impl PamHooks for PamRssh {
         let pam_vars = pam_items::PamItemsMap::new(&pamh);
         let mut ssh_agent_addr = String::new();
         let mut auth_key_file = String::new();
-        let mut authorized_keys_command = String::new();
-        let mut authorized_keys_command_user = String::new();
         let mut cue = false;
         let mut request_challenge = false;
         let mut cue_prompt = "Please touch the device.".to_string();
@@ -175,15 +154,15 @@ impl PamHooks for PamRssh {
                     }
                     "auth_key_file" => {
                         non_empty_option_check(&kv)?;
-                        auth_key_file = substitute_variables(&kv, &pam_vars)?;
+                        if !auth_key_file.is_empty() {
+                            return Err(RsshErr::OptNameErr("duplicate auth_key_file".to_string()).into_ptr());
+                        }
+                        let user = get_username_from_pam(pamh)?;
+                        auth_key_file = trusted_keys::expand_path(kv[1], user)?;
                     }
-                    "authorized_keys_command" => {
-                        non_empty_option_check(&kv)?;
-                        authorized_keys_command = substitute_variables(&kv, &pam_vars)?;
-                    }
-                    "authorized_keys_command_user" => {
-                        non_empty_option_check(&kv)?;
-                        authorized_keys_command_user = substitute_variables(&kv, &pam_vars)?;
+                    "authorized_keys_command" | "authorized_keys_command_user" => {
+                        error!("External authorized key commands are disabled in the strict LabSpace build");
+                        return Err(RsshErr::OptNameErr(kv[0].to_string()).into_ptr());
                     }
                     "cue" => cue = true,
                     "cue_prompt" => {
@@ -210,6 +189,11 @@ impl PamHooks for PamRssh {
             }
         }
 
+        if auth_key_file.is_empty() {
+            error!("An explicit root-controlled auth_key_file is required");
+            return PamResultCode::PAM_CRED_INSUFFICIENT;
+        }
+
         let addr_from_env;
         if ssh_agent_addr.is_empty() {
             let agent_addr_os = std::env::var_os("SSH_AUTH_SOCK");
@@ -230,11 +214,7 @@ impl PamHooks for PamRssh {
             }
         }
 
-        let authorized_keys_result = if authorized_keys_command.is_empty() {
-            read_authorized_keys(pamh, &auth_key_file)
-        } else {
-            retrieve_authorized_keys_from_cmd(pamh, &authorized_keys_command, &authorized_keys_command_user)
-        };
+        let authorized_keys_result = read_authorized_keys(&auth_key_file);
         let authorized_keys = match authorized_keys_result {
             Ok(u) => {
                 info!("Got {} entries from authorized_keys", u.len());
