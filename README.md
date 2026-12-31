@@ -131,13 +131,38 @@ To mitigate this risk, you may configure the `auth_key_file` to a file only writ
 auth sufficient libpam_rssh.so auth_key_file=/etc/authorized_keys/${user}.keys
 ```
 
+## Agent protocol limits (LabSpace)
+
+The SSH agent is an untrusted protocol peer, even if its socket was supplied
+by the calling user. The LabSpace decoder accepts only the response types
+needed for authentication, validates each length before allocation, and
+rejects malformed or trailing data. The pinned ssh-agent submodule is still
+used for protocol types and outbound serialization; its generic decoder is
+not used for incoming authentication data.
+
+- Frame limit: 256 KiB; individual key and signature blobs: 16 KiB.
+- Identity limit: 1024 per response; identity comment: 4 KiB.
+- Connection and identity request: 5 seconds; signature request: 60 seconds
+  (including the time to enter a PIN or touch the hardware token).
+- These are wall-clock exchange deadlines, not per-packet idle timers.
+  Linux Unix socket connection establishment is also bounded; on other Unix
+  systems the native Unix socket connect call is still blocking.
+- Failed exchanges close the stream, and signature requests are not replayed.
+- Explicitly configured numeric TCP addresses remain supported, but ordinary
+  SSH agent forwarding should use a local Unix socket.
+
+These limits are deliberately conservative. Unsupported key formats are
+ignored in agent identity lists. Invalid responses fail authentication.
+They reduce resource exhaustion risk; they do not prove the module is
+free of all vulnerabilities.
+
 ## Optional Arguments
 
 The following arguments are supported:
 
 - `loglevel=<off|error|warn|info|debug|trace>` Select the level of messages logged to syslog. Defaults to `warn`.
 - `debug` Equivalent to `loglevel=debug`. 
-- `ssh_agent_addr=<IP:port or UNIX domain address>` The address of ssh-agent. Defaults to the value of `SSH_AUTH_SOCK` environment variable, which is set by ssh automatically.
+- `ssh_agent_addr=<IP:port or UNIX domain address>` Explicit administrator-configured address of ssh-agent. If omitted, `SSH_AUTH_SOCK` must be an absolute Unix socket path; TCP addresses are not accepted from the environment.
 - `auth_key_file=<Path to authorized_keys>` Public keys allowed for user authentication. Defaults to `<home>/.ssh/authorized_keys`. `<home>` is read from system configuration, usually it expands to `/home/<username>`.
 - `authorized_keys_command=<Path to command>` A command to generate the authorized_keys. It takes a single argument, the username of the user being authenticated. The standard output of this command will be parsed as authorized_keys. The `auth_key_file` will be ignored if you specify this argument.
 - `authorized_keys_command_user=<Username>` The `authorized_keys_command` will be run as the user specified here. If this argument is omitted, the `authorized_keys_command` will be run as the user being authenticated.

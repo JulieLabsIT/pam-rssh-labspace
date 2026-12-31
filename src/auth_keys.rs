@@ -5,7 +5,8 @@ extern "C" {
 }
 use base64::{Engine as _, engine::general_purpose};
 use pwd::Passwd;
-use ssh_agent::proto::from_bytes;
+use ssh_agent::proto::KeyTypeEnum;
+use super::wire;
 use ssh_agent::proto::public_key::PublicKey;
 
 use std::fs;
@@ -49,14 +50,20 @@ fn parse_pubkey_fields(line: &str) -> Result<PublicKey, ErrType> {
     if let Some(algo) = fields.next() {
         if let Some(b64key) = fields.next() {
             let b64trimmed = b64key.trim_end();
-            debug!("parse_pubkey_fields: {} {}", algo, b64trimmed);
+            if b64trimmed.len() > ((wire::MAX_KEY_BLOB + 2) / 3) * 4 {
+                return Err(RsshErr::ParsePubkeyErr.into_ptr());
+            }
             let key = general_purpose::STANDARD.decode(b64trimmed)
                 .map_err(|_| RsshErr::ParsePubkeyErr)
-                .and_then(|blob| from_bytes(&blob).map_err(|_| RsshErr::ParsePubkeyErr))?;
+                .and_then(|blob| wire::public_key(&blob).map_err(|_| RsshErr::ParsePubkeyErr))?;
+            if key.key_type() != algo {
+                return Err(RsshErr::ParsePubkeyErr.into_ptr());
+            }
+            debug!("Parsed authorized key type: {}", algo);
             return Ok(key);
         }
     }
-    warn!("At least two fields are required: `{}`", line);
+    debug!("At least two fields are required for an authorized key");
     return Err(RsshErr::ParsePubkeyErr.into_ptr());
 }
 

@@ -8,6 +8,7 @@ mod sign_verify;
 mod ssh_agent_auth;
 mod pam_items;
 mod request;
+mod wire;
 
 use log::*;
 use pam::constants::{PamFlag, PamResultCode, PAM_TEXT_INFO};
@@ -219,6 +220,12 @@ impl PamHooks for PamRssh {
             debug!("SSH-Agent address: {}", ssh_agent_addr);
             if ssh_agent_addr.is_empty() {
                 error!("SSH agent socket address not configured");
+                return PamResultCode::PAM_AUTHINFO_UNAVAIL;
+            }
+            // SSH_AUTH_SOCK is caller-controlled. Only accept an absolute local
+            // socket path from the environment, never a TCP destination.
+            if !ssh_agent_addr.starts_with('/') {
+                error!("SSH_AUTH_SOCK must be an absolute Unix socket path");
                 return PamResultCode::PAM_AUTHINFO_UNAVAIL;
             }
         }

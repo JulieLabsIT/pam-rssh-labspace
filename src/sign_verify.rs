@@ -5,7 +5,8 @@ use openssl::nid::Nid;
 use openssl::pkey::{PKey, Public};
 use ssh_agent::proto;
 use ssh_agent::proto::public_key::PublicKey;
-use ssh_agent::proto::from_bytes;
+use ssh_agent::proto::KeyTypeEnum;
+use super::wire;
 
 use super::error::RsshErr;
 
@@ -104,8 +105,8 @@ fn decode_signature_blob(blob: &[u8], pubkey: &PublicKey) -> Result<Vec<u8>, Err
             use openssl::bn::BigNum;
             use openssl::ecdsa::EcdsaSig;
 
-            let data: proto::EcDsaSignatureData = from_bytes(&blob)?;
-            trace!("ECDSA signature: r={:02X?} s={:02X?}", data.r, data.s);
+            let data = wire::ecdsa_signature(blob)?;
+            trace!("ECDSA signature component lengths: r={} s={}", data.r.len(), data.s.len());
             let r = BigNum::from_slice(&data.r)?;
             let s = BigNum::from_slice(&data.s)?;
 
@@ -115,11 +116,7 @@ fn decode_signature_blob(blob: &[u8], pubkey: &PublicKey) -> Result<Vec<u8>, Err
             if blob.len() != 40 {
                 return Err(RsshErr::InvalidSigErr.into_ptr());
             }
-            trace!(
-                "DSA signature: r={:02X?} s={:02X?}",
-                &blob[..20],
-                &blob[20..]
-            );
+            trace!("DSA signature length: {}", blob.len());
             // Blob to ASN.1 SEQUENCE(INTEGER,INTEGER)
             let mut r = build_asn1_integer(&blob[..20]);
             let mut s = build_asn1_integer(&blob[20..]);
@@ -129,7 +126,7 @@ fn decode_signature_blob(blob: &[u8], pubkey: &PublicKey) -> Result<Vec<u8>, Err
             Ok(seq)
         }
         _ => {
-            trace!("signature: blob={:02X?}", blob);
+            trace!("signature length: {}", blob.len());
             Ok(blob.to_vec())
         }
     }
@@ -147,7 +144,10 @@ fn preprocess_content_and_sig(
     match pubkey {
         // regenerate the message as per U2F spec
         PublicKey::SkEcDsa(_) | PublicKey::SkEd25519(_) => {
-            let sig: proto::SkSignature = from_bytes(ssh_sig)?;
+            let sig = wire::sk_signature(ssh_sig)?;
+            if sig.algorithm != pubkey.key_type() {
+                return Err(RsshErr::InvalidSigErr.into_ptr());
+            }
             let app = match pubkey {
                 PublicKey::SkEcDsa(k) => &k.application,
                 PublicKey::SkEd25519(k) => &k.application,
@@ -176,7 +176,17 @@ fn preprocess_content_and_sig(
         }
         // "msg" is untouched otherwise
         _ => {
-            let sig: proto::Signature = from_bytes(ssh_sig)?;
+            let sig = wire::signature(ssh_sig)?;
+            // RSA requests explicitly use RSA-SHA2-256; all other signatures
+            // must agree with the corresponding public-key algorithm.
+            let expected = if matches!(pubkey, PublicKey::Rsa(_)) {
+                "rsa-sha2-256".to_string()
+            } else {
+                pubkey.key_type()
+            };
+            if sig.algorithm != expected {
+                return Err(RsshErr::InvalidSigErr.into_ptr());
+            }
             Ok((msg.to_vec(), decode_signature_blob(&sig.blob, pubkey)?))
         }
     }
@@ -267,7 +277,7 @@ pub fn verify_signature(
 
     if let PublicKey::MlDsa44Ed25519(key) = pubkey {
         debug!("SSH public key: ML-DSA-44 and Ed25519 composite");
-        let sig: proto::Signature = from_bytes(ssh_signature)?;
+        let sig = wire::signature(ssh_signature)?;
         if sig.algorithm != MLDSA44_ED25519 {
             return Err(RsshErr::InvalidSigErr.into_ptr());
         }
@@ -576,7 +586,7 @@ fn mldsa_test_vector() -> (PublicKey, proto::Signature) {
     let sig = general_purpose::STANDARD
         .decode(include_str!("../testdata/mldsa44_ed25519.sig").trim())
         .unwrap();
-    (keys[0].pubkey.clone(), from_bytes(&sig).unwrap())
+    (keys[0].pubkey.clone(), wire::signature(&sig).unwrap())
 }
 
 #[cfg(all(test, ossl350))]
